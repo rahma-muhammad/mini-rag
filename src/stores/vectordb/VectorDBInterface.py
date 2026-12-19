@@ -29,7 +29,7 @@ class VectorDBInterface(ABC):
         pass
 
     @abstractmethod
-    def create_collection(self, collection_name: str, vector_size: int, distance_metric: str):
+    def create_collection(self, collection_name: str, embedding_size: int, do_reset: bool):
         pass
 
     @abstractmethod
