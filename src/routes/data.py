@@ -4,7 +4,7 @@ from fastapi import FastAPI, APIRouter, Depends, UploadFile, status, Request
 from fastapi.responses import JSONResponse
 import logging 
 from helpers.config import Settings, get_settings
-from controllers import DataController, ProcessController
+from controllers import DataController, ProcessController, NLPController
 from models import ResponseSignal
 from models.ProjectModel import ProjectModel
 from models.ChunkModel import ChunkModel
@@ -87,6 +87,13 @@ async def process_endpoint(request: Request, project_id: int, process_request: P
     
     asset_model = await AssetModel.create_instance(db_client=request.app.db_client)
 
+    nlp_controller = NLPController(
+        vectordb_client=request.app.vectordb_client,
+        embedding_client=request.app.embedding_client,
+        generation_client=request.app.generation_client,
+        template_parser=request.app.template_parser
+    )
+
     file_id_list = {}
     if process_request.file_id:
         asset_id = await asset_model.get_asset_id(
@@ -115,6 +122,10 @@ async def process_endpoint(request: Request, project_id: int, process_request: P
         }
 
     if do_reset == 1:
+        # delete associated vector collections
+        _ = await nlp_controller.reset_vector_db_collection(project=project)
+
+        # delete associated chunks
         num_deleted_chunks = await chunk_model.delete_chunks_by_project_id(
             project_id=project.project_id
         )
