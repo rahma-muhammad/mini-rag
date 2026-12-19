@@ -1,5 +1,6 @@
 from ..LLMInterface import LLMInterface
 from ..LLMEnums import OpenAIEnums
+from typing import Union, List
 import logging
 from fastembed import TextEmbedding
 
@@ -24,11 +25,14 @@ class FastEmbedProvider(LLMInterface):
     def generate_text(self, prompt: str, chat_history: list = [], max_output_tokens: int = None, temperature: float = None):
         raise NotImplementedError
 
-    def embed_text(self, text: str, document_type: str= None):
+    def embed_text(self, text: Union[str, List[str]], document_type: str= None):
         if not self.client:
             self.logger.error("FastEmbed model not initialized.")
             return None
         
+        if isinstance(text, str):
+            text = [text]
+
         if not self.embedding_model_id:
             self.logger.error("Embedding model ID not set.")
             return None
@@ -39,7 +43,7 @@ class FastEmbedProvider(LLMInterface):
             self.logger.error("Failed to get embedding from SentenceTransformer.")
             return None
         
-        return response[0]
+        return response
     
     def construct_prompt(self, prompt, role):
         raise NotImplementedError
