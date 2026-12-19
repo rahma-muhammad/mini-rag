@@ -6,6 +6,7 @@ from models.ProjectModel import ProjectModel
 from models.ChunkModel import ChunkModel
 from routes.schemes.nlp import PushRequest, SearchRequest
 from controllers import NLPController
+from tqdm.auto import tqdm
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -22,39 +23,13 @@ async def index_project(request: Request, project_id: int, push_request: PushReq
     )
     if not project:
         return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "signal": ResponseSignal.NO_PROJECT_FOUND.value
-                }
-            )
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "signal": ResponseSignal.NO_PROJECT_FOUND.value
+            }
+        )
     
     chunk_model = await ChunkModel.create_instance(db_client=request.app.db_client)
-
-    page_number = 1
-    page_size = 100
-    data_chunks = []
-
-    num_chunks = 0
-
-    while True:
-        chunks = await chunk_model.get_chunks_by_project_id(
-            project_id=project.project_id,
-            page_number=page_number,
-            page_size=page_size
-        )
-        if not chunks:
-            break
-        data_chunks.extend(chunks)
-        page_number += page_size
-        num_chunks += len(chunks)
-
-    if not data_chunks or len(data_chunks) == 0:
-        return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "signal": ResponseSignal.NO_DATA_CHUNKS_FOUND.value
-                }
-            )
 
     nlp_controller = NLPController(
         embedding_client = request.app.embedding_client,
@@ -63,28 +38,69 @@ async def index_project(request: Request, project_id: int, push_request: PushReq
         template_parser=request.app.template_parser
     )
 
-    chunks_ids =  [ c.chunk_id for c in data_chunks ]
 
-    try:
-        _ = nlp_controller.index_into_vector_db(
-            project= project, 
-            data_chunks= data_chunks, 
-            chunks_ids= chunks_ids,
-            do_reset= push_request.do_reset
+    # create collection if it doesn't exist
+    collection_name = nlp_controller.create_collection_name(
+        project_id= project_id
+    )
+    _ = await request.app.vectordb_client.create_collection(
+        collection_name=collection_name,
+        embedding_size=request.app.embedding_client.embedding_size,
+        do_reset=push_request.do_reset
+    )
+
+    # setup batching
+    total_chunks_count = await chunk_model.get_total_chunks_count(
+        project_id=project.project_id
+    )
+    pbar = tqdm(
+        total=total_chunks_count,
+        desc="Vector DB Indexing",
+        position=0,
+    )
+    page_number = 1
+    page_size = 100
+    idx = 0
+    has_records = True
+    inserted_items_count = 0
+
+    while has_records:
+        chunks = await chunk_model.get_chunks_by_project_id(
+            project_id=project.project_id,
+            page_number=page_number,
+            page_size=page_size
         )
-    except Exception as e:
-        logger.error(f"Error indexing into vector DB: {str(e)}")
-        return JSONResponse(
+        if len(chunks):
+            page_number += 1
+
+        if not chunks or len(chunks) == 0:
+            has_records = False
+            break
+
+        chunks_ids = [ chunk.chunk_id for chunk in chunks]
+        idx += len(chunks)
+
+        is_inserted = await nlp_controller.index_into_vector_db(
+            project= project, 
+            data_chunks= chunks, 
+            chunks_ids= chunks_ids,
+        )
+
+        if not is_inserted:
+            return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 content={
                     "signal": ResponseSignal.ERROR_INDEXING_TO_VECTOR_DB.value
                 }
             )
-    
+
+        pbar.update(len(chunks))
+        inserted_items_count += len(chunks)
+
     return JSONResponse(
         content={
             "signal": ResponseSignal.SUCCESS_INDEXING_TO_VECTOR_DB.value,
-            "num_chunks_indexed": num_chunks
+            "num_chunks_indexed": inserted_items_count
         }
     )
 
@@ -109,7 +125,7 @@ async def get_index_info(request: Request, project_id: int):
         template_parser=request.app.template_parser
     )
     try:
-        info = nlp_controller.get_vector_db_collection_info(project=project)
+        info = await nlp_controller.get_vector_db_collection_info(project=project)
     except Exception as e:
         logger.error(f"Error getting vector DB collection info: {str(e)}")
         return JSONResponse(
@@ -146,7 +162,7 @@ async def search_project(request: Request, project_id: int, search_request: Sear
         template_parser = request.app.template_parser
     )
 
-    results = nlp_controller.search_from_vector_db(
+    results = await nlp_controller.search_from_vector_db(
         project=project, 
         query=search_request.text, 
         limit=search_request.limit)
@@ -188,7 +204,7 @@ async def answer_query(request: Request, project_id: int, search_request: Search
         template_parser = request.app.template_parser
     )
 
-    answer, full_prompt, history = nlp_controller.answer_rag_question(
+    answer, full_prompt, history = await nlp_controller.answer_rag_question(
         project=project, 
         query=search_request.text, 
         limit=search_request.limit)
