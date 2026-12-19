@@ -26,9 +26,9 @@ async def lifespan(app: FastAPI):
     app.embedding_client = llm_provider_factory.create_provider(settings.EMBEDDING_PROVIDER)
     app.embedding_client.set_embedding_model(settings.EMBEDDING_MODEL_ID, settings.EMBEDDING_SIZE)
 
-    vectordb_factory = VectorDBProviderFactory(config=settings)
+    vectordb_factory = VectorDBProviderFactory(config=settings, db_client=app.db_client)
     app.vectordb_client = vectordb_factory.create_provider(provider_name=settings.VECTORDB_PROVIDER)
-    app.vectordb_client.connect()
+    await app.vectordb_client.connect()
 
     app.template_parser = TemplateParser(
         language= settings.USED_LANGUAGE,
@@ -36,8 +36,8 @@ async def lifespan(app: FastAPI):
     )
     
     yield
-    app.db_engine.dispose()
-    app.vectordb_client.disconnect()
+    await app.db_engine.dispose()
+    await app.vectordb_client.disconnect()
     
 app = FastAPI(lifespan=lifespan)
 app.include_router(base.base_router)
