@@ -26,8 +26,10 @@ source .venv/bin/activate
 - install dependencies
 
 ```bash 
+cd src
 pip install -r requirements.txt
 ```
+
 
 - run docker 
 
@@ -35,6 +37,12 @@ pip install -r requirements.txt
 cd docker
 # start in background (detached). On Linux you may need sudo; on macOS/Windows you usually don't.
 docker compose up -d
+```
+
+- postgres database migration
+```bash
+cd src/models/db_schemes/minirag/
+alembic upgrade head
 ```
 - run app
 
