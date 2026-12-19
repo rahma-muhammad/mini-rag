@@ -3,7 +3,8 @@ from ..VectorDBEnums import (VectorDBDistanceMetric, PgVectorIndexTypeEnums, PgV
 from models.NLPModel import RetrievedDocument
 from typing import List
 import uuid
-import logging 
+import logging
+import json 
 from sqlalchemy.sql import text as sql_text
 
 class PGVectorProvider(VectorDBInterface):
@@ -13,9 +14,15 @@ class PGVectorProvider(VectorDBInterface):
         self.default_vector_size = default_vector_size
         self.distance_method = distance_method 
         self.index_threshold = index_threshold
-        self.pgvector_table_prefix = PgVectorTableSchemaEnums.TABLE_PREFIX.value
+
+        if distance_method == VectorDBDistanceMetric.COSINE.value:
+            self.distance_method = PgVectorDistanceMethodEnums.COSINE.value
+        elif distance_method == VectorDBDistanceMetric.DOT.value:
+            self.distance_method = PgVectorDistanceMethodEnums.DOT.value
+
+        self.pgvector_table_prefix = PgVectorTableSchemaEnums._PREFIX.value
         self.logger = logging.getLogger("uvicorn")
-        self.default_index_name = lambda collection_name: f"{collection_name} "
+        self.default_index_name = lambda collection_name: f"{collection_name}_idx"
 
     async def connect(self):
         # Activate vector extention on first time if not found
@@ -55,18 +62,24 @@ class PGVectorProvider(VectorDBInterface):
                     WHERE tablename = :collection_name
                 ''')
 
-                count_sql = sql_text('SELECT COUNT(*) FROM :collection_name')
+                count_sql = sql_text(f'SELECT COUNT(*) FROM {collection_name}')
 
                 table_info = await session.execute(table_info_sql, {"collection_name": collection_name})
 
-                record_count = await session.execute(count_sql, {"collection_name": collection_name})
+                record_count = await session.execute(count_sql)
 
                 table_data = table_info.fetchone()
                 if not table_data:
                     return None
                 
                 return {
-                    "table_info": dict(table_data),
+                    "table_info": {
+                        "schemaname": table_data[0],
+                        "tablename": table_data[1],
+                        "tableowner": table_data[2],
+                        "tablespace": table_data[3],
+                        "hasindexes": table_data[4]
+                    },
                     "record_count": record_count.scalar_one()
                 }
             
@@ -74,8 +87,8 @@ class PGVectorProvider(VectorDBInterface):
         async with self.db_client() as session:
             async with session.begin():
                 self.logger.info(f"Deleting collection: {collection_name}")
-                drop_table_sql = sql_text('DROP TABLE IF EXISTS :collection_name')
-                await session.execute(drop_table_sql, {"collection_name": collection_name})
+                drop_table_sql = sql_text(f'DROP TABLE IF EXISTS {collection_name}')
+                await session.execute(drop_table_sql)
                 await session.commit()
 
         return True
@@ -91,20 +104,21 @@ class PGVectorProvider(VectorDBInterface):
             async with self.db_client() as session:
                 async with session.begin():
                     create_table_sql = sql_text(
-                        'CREATE TABLE :collection_name ('
+                        f'CREATE TABLE {collection_name} ('
                         f'{PgVectorTableSchemaEnums.ID.value} bigserial PRIMARY KEY,'
                         f'{PgVectorTableSchemaEnums.TEXT.value} text, '
                         f'{PgVectorTableSchemaEnums.VECTOR.value} vector({embedding_size}), '
                         f'{PgVectorTableSchemaEnums.METADATA.value} jsonb DEFAULT \'{{}}\', '
                         f'{PgVectorTableSchemaEnums.CHUNK_ID.value} integer, '
-                        f'FOREIGN KEY ({PgVectorTableSchemaEnums.CHUNK_ID.value}) REFERENCES chunks(chunk_id)'
+                        f'FOREIGN KEY ({PgVectorTableSchemaEnums.CHUNK_ID.value}) REFERENCES data_chunks(chunk_id)'
                         ')'
                     )
-                    await session.execute(create_table_sql, {"collection_name": collection_name})
+                    await session.execute(create_table_sql)
                 await session.commit()
             return True
         
         return False
+    
     async def is_index_exists(self, collection_name: str) -> bool:
         index_name = self.default_index_name(collection_name)
         async with self.db_client() as session:
@@ -130,11 +144,9 @@ class PGVectorProvider(VectorDBInterface):
         
         async with self.db_client() as session:
             async with session.begin():
-                count_sql = sql_text("""
-                SELECT COUNT(*) FROM :collection_name
-                """)
-                result = await session.execute(count_sql, {"collection_name": collection_name})
-                records_count = result.scaler_one()
+                count_sql = sql_text(f"SELECT COUNT(*) FROM {collection_name}")
+                result = await session.execute(count_sql)
+                records_count = result.scalar_one()
                 if records_count < self.index_threshold:
                     return False
                 self.logger.info(f"START: Creating vector index for collection: {collection_name}")
@@ -143,10 +155,23 @@ class PGVectorProvider(VectorDBInterface):
                 create_idx_sql = sql_text(
                     f'CREATE INDEX {index_name} ON {collection_name} USING {index_type} ({PgVectorTableSchemaEnums.VECTOR.value} {self.distance_method})'
                 )
-                session.execute(create_idx_sql)
+                await session.execute(create_idx_sql)
                 self.logger.info(f"END: Created vector index for collection: {collection_name}")
             await session.commit()
             return True
+
+    async def reset_vector_index(self, collection_name: str, index_type: str = PgVectorIndexTypeEnums.HNSW.value):
+        index_name = self.default_index_name(collection_name)
+        async with self.db_client() as session:
+            async with session.begin():
+                reset_idx_sql = sql_text(
+                    f'DROP INDEX IF EXISTS {index_name}'
+                )
+                await session.execute(reset_idx_sql)
+        return await self.create_vector_index(
+            collection_name=collection_name,
+            index_type=index_type
+        )
 
     async def insert_vector(self, collection_name: str, vector: list, text: str, record_id: str = None, metadata: dict=None):
         is_collection_exists = await self.collection_exists(collection_name=collection_name)
@@ -165,13 +190,16 @@ class PGVectorProvider(VectorDBInterface):
                 f'({PgVectorTableSchemaEnums.TEXT.value}, {PgVectorTableSchemaEnums.VECTOR.value}, {PgVectorTableSchemaEnums.METADATA.value}, {PgVectorTableSchemaEnums.CHUNK_ID.value}) '
                 'VALUES (:text, :vector, :metadata, :chunk_id)'
                 )
+                metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else '{}'
                 await session.execute(insert_sql, {
                     "text": text,
                     "vector": "[" + ",".join([ str(v) for v in vector]) + "]",  # Note: it takes a str, not a list !
-                    "metadata": metadata,
+                    "metadata": metadata_json,
                     "chunk_id": record_id
                 })
             await session.commit()
+
+        await self.create_vector_index(collection_name=collection_name)
 
         return True
     
@@ -201,10 +229,11 @@ class PGVectorProvider(VectorDBInterface):
                     values = []
 
                     for _text, _vector, _metadata, _record_id in zip(batch_texts, batch_vectors, batch_metadatas, batch_record_ids):
+                        metadata_json = json.dumps(_metadata, ensure_ascii=False) if _metadata is not None else '{}'
                         values.append({
                             "text": _text,
                             "vector": "[" + ",".join([ str(v) for v in _vector]) + "]",  # Note: it takes a str, not a list !
-                            "metadata":_metadata,
+                            "metadata":metadata_json,
                             "chunk_id": _record_id
                         })
                     
@@ -214,11 +243,14 @@ class PGVectorProvider(VectorDBInterface):
 
                     await session.execute(batch_insert_sql, values)
             await session.commit()
+
+        await self.create_vector_index(collection_name=collection_name)
+
         return True
     
 
     async def search_vector(self, collection_name: str, query_vector: list, limit: int)-> List[RetrievedDocument]:
-        is_collection_existed = await self.is_collection_existed(collection_name=collection_name)
+        is_collection_existed = await self.collection_exists(collection_name=collection_name)
         if not is_collection_existed:
             self.logger.error(f"Can not search for records in a non-existed collection: {collection_name}")
             return False
