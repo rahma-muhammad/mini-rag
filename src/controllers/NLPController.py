@@ -1,3 +1,5 @@
+"""This module contains the NLPController class, which is responsible for handling natural language processing tasks such as embedding text, indexing data into a vector database, searching for relevant documents, and generating answers to questions using a retrieval-augmented generation (RAG) approach."""
+
 from .BaseController import BaseController
 from stores.llm.LLMEnums import DocumentTypeEnum
 from stores.vectordb.VectorDBEnums import VectorDBDistanceMetric
@@ -14,20 +16,20 @@ class NLPController(BaseController):
         self.template_parser = template_parser
 
     def create_collection_name(self, project_id: str):
-        return f"collection_{project_id}".strip()
+        return f"collection_{self.vectordb_client.default_vector_size}_{project_id}".strip()
     
-    def reset_vector_db_collection(self, project: Project):
+    async def reset_vector_db_collection(self, project: Project):
         collection_name = self.create_collection_name(project_id=project.project_id)
-        return self.vectordb_client.delete_collection(collection_name=collection_name)
+        return await self.vectordb_client.delete_collection(collection_name=collection_name)
     
-    def get_vector_db_collection_info(self, project: Project):
+    async def get_vector_db_collection_info(self, project: Project):
         collection_name = self.create_collection_name(project_id=project.project_id)
-        collection_info =  self.vectordb_client.get_collection_info(collection_name=collection_name)
+        collection_info = await self.vectordb_client.get_collection_info(collection_name=collection_name)
         return json.loads(
             json.dumps(collection_info, default=lambda x: x.__dict__)
         )
     
-    def index_into_vector_db(self, project: Project, data_chunks: List[DataChunk], chunks_ids: List[int], do_reset: int = 0):
+    async def index_into_vector_db(self, project: Project, data_chunks: List[DataChunk], chunks_ids: List[int], do_reset: int = 0):
         # step1: get collection name
         collection_name = self.create_collection_name(project_id=project.project_id)
 
@@ -35,22 +37,20 @@ class NLPController(BaseController):
         texts = [ c.chunk_text for c in data_chunks ]
         metadata = [ c.chunk_metadata for c in  data_chunks]
 
-        vectors = [
-        self.embedding_client.embed_text(text=text, 
+        vectors = self.embedding_client.embed_text(text=texts, 
           document_type=DocumentTypeEnum.DOCUMENT.value)
-        for text in texts ]
+
 
         # step3: create collection if not exists
-        _ = self.vectordb_client.create_collection(
+        _ = await self.vectordb_client.create_collection(
             collection_name=collection_name,
             embedding_size=self.embedding_client.embedding_size,
-            distance_metric=VectorDBDistanceMetric.COSINE.value,
             do_reset=do_reset,
         )
 
         # step4: insert vectors into collection
 
-        _ = self.vectordb_client.insert_vectors(
+        _ = await self.vectordb_client.insert_vectors(
             collection_name=collection_name, 
             vectors= vectors,
             texts=texts,
@@ -60,30 +60,37 @@ class NLPController(BaseController):
 
         return True
     
-    def search_from_vector_db(self, project: Project, query: str, limit: int=5):
+    async def search_from_vector_db(self, project: Project, query: str, limit: int=5):
+        query_vector = None
         # step1: get collection name
         collection_name = self.create_collection_name(project_id=project.project_id)
 
         # step2: embed query
-        vector = self.embedding_client.embed_text(text=query, document_type=DocumentTypeEnum.QUERY.value)
+        vectors = self.embedding_client.embed_text(text=query, document_type=DocumentTypeEnum.QUERY.value)
 
-        if len(vector) == 0:
+        if not vectors or len(vectors) == 0:
             return False
+        
+        if isinstance(vectors, list) and len(vectors) > 0:
+            query_vector = vectors[0]
 
-        # stp3: search in vector db
+        if query_vector.all() == None:
+            return False
+        
+        # step3: search in vector db
 
-        results = self.vectordb_client.search_vector(
+        results = await self.vectordb_client.search_vector(
             collection_name=collection_name,
-            query_vector=vector,
+            query_vector=query_vector,
             limit= limit
         )
 
         return results
 
-    def answer_rag_question(self, project: Project, query: str, limit: int= 5):
+    async def answer_rag_question(self, project: Project, query: str, limit: int= 5):
         answer, full_prompt, history = None, None, None
         # 1 retrieve documents
-        retrieved_documents = self.search_from_vector_db(
+        retrieved_documents = await self.search_from_vector_db(
             project=project,
             query= query,
             limit=limit
