@@ -9,6 +9,9 @@ from helpers.config import get_settings
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
+# Import Prometheus metrics setup
+from utils.metrics import setup_metrics
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -40,6 +43,8 @@ async def lifespan(app: FastAPI):
     await app.vectordb_client.disconnect()
     
 app = FastAPI(lifespan=lifespan)
+
+setup_metrics(app)  # Setup Prometheus metrics
 app.include_router(base.base_router)
 app.include_router(data.data_router)
 app.include_router(nlp.nlp_router)
