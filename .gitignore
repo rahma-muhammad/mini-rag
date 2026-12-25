@@ -28,7 +28,6 @@ pip-delete-this-directory.txt
 
 # Virtual environment
 venv/
-env/
 .venv/
 # Add other common virtual environment names if you use them, e.g., myenv/
 
